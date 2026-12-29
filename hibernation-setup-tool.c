@@ -85,6 +85,10 @@ static bool log_needs_syslog = false;
  * if we got a cold boot or not. */
 static const char hibernate_lock_file_name[] = "/etc/hibernation-setup-tool.last_hibernation";
 
+/* Only root can create entries in /run, and it's a tmpfs on systemd distros, so
+ * its contents survive a resume but not a cold boot. */
+#define STATE_DIR "/run/hibernation-setup-tool"
+
 enum host_vm_notification {
     HOST_VM_NOTIFY_COLD_BOOT,                /* Sent every time system cold boots */
     HOST_VM_NOTIFY_HIBERNATING,              /* Sent right before hibernation */
@@ -1473,46 +1477,43 @@ static void notify_vm_host(enum host_vm_notification notification)
     log_notice("Changed hibernation state to: %s\n", types[notification]);
 }
 
-static int recursive_rmdir_cb(const char *fpath, const struct stat *st, int typeflag, struct FTW *ftwbuf)
+static bool ensure_state_dir(void)
 {
-    (void)st;
-    (void)ftwbuf;
+    struct stat st;
+    struct statfs stfs;
 
-    switch (typeflag) {
-    case FTW_SLN: /* symbolic link pointing to a non-existing file */
-    case FTW_F:   /* regular file */
-        return unlink(fpath) == 0 ? FTW_CONTINUE : FTW_STOP;
-
-    case FTW_D: /* directory */
-        return rmdir(fpath) == 0 ? FTW_CONTINUE : FTW_STOP;
-
-    case FTW_DP: 
-        log_info("Removing %s directory. Its subdirectories and subfiles have been visited.", fpath);
-        return rmdir(fpath) == 0 ? FTW_CONTINUE : FTW_STOP;
-    
-    case FTW_SL:
-        /* We refuse to follow symbolic links as it might lead us to some directory outside
-         * the one we're trying to remove.  The only symlinks we care about are those that
-         * point to a path that does not exist, but we delete those before doing anything
-         * anyway. */
-        log_info("%s is a symbolic link. Refusing to follow.", fpath);
-        return FTW_STOP;
-
-    case FTW_DNR:
-        log_info("Can't read directory %s", fpath);
-        return FTW_STOP;
-
-    case FTW_NS:
-        log_info("stat() failed on %s", fpath);
-        return FTW_STOP;
-
-    default:
-        log_info("nftw callback called with unknown typeflag %d, stopping", typeflag);
-        return FTW_STOP;
+    if (mkdir(STATE_DIR, 0700) < 0 && errno != EEXIST) {
+        log_info("Couldn't create %s: %s", STATE_DIR, strerror(errno));
+        return false;
     }
-}
 
-static bool recursive_rmdir(const char *path) { return nftw(path, recursive_rmdir_cb, 16, FTW_DEPTH | FTW_PHYS | FTW_ACTIONRETVAL) == 0; }
+    /* Validate through a file descriptor, so all checks apply to the same directory. */
+    int fd = open(STATE_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        log_info("Couldn't open %s: %s", STATE_DIR, strerror(errno));
+        return false;
+    }
+
+    if (fstat(fd, &st) < 0 || fstatfs(fd, &stfs) < 0) {
+        log_info("Couldn't inspect %s: %s", STATE_DIR, strerror(errno));
+        close(fd);
+        return false;
+    }
+
+    close(fd);
+
+    if (st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+        log_info("%s must be owned by root and writable only by root", STATE_DIR);
+        return false;
+    }
+
+    if (stfs.f_type != TMPFS_MAGIC) {
+        log_info("%s isn't on a tmpfs filesystem; it's needed to detect cold boots", STATE_DIR);
+        return false;
+    }
+
+    return true;
+}
 
 static int handle_pre_systemd_suspend_notification(const char *action)
 {
@@ -1520,67 +1521,12 @@ static int handle_pre_systemd_suspend_notification(const char *action)
     if (!strcmp(action, "hibernate")) {
         log_info("Running pre-hibernate hooks");
 
-        /* Creating this directory with the right permissions is racy as
-         * we're writing to tmp which is world-writable.  So do our best
-         * here to ensure that if this for loop terminates normally, the
-         * directory is empty and readable/writable only by us.  In normal
-         * scenarios (i.e. nobody else tried creating a directory with that
-         * name), this will succeed the first try.  This directory will be
-         * removed when we resume. */
-        for (int try = 0;; try++) {
-            if (try > 10) {
-                notify_vm_host(HOST_VM_NOTIFY_PRE_HIBERNATION_FAILED);
-                log_fatal("Tried too many times to create /tmp/hibernation-setup-tool and failed. Giving up");
-            }
-
-            if (!mkdir("/tmp/hibernation-setup-tool", 0700))
-                break;
-            if (errno != EEXIST) {
-                notify_vm_host(HOST_VM_NOTIFY_PRE_HIBERNATION_FAILED);
-                log_fatal("Couldn't create location to store hibernation agent state: %s", strerror(errno));
-            }
-
-            struct stat st;
-            if (!stat("/tmp/hibernation-setup-tool", &st)) {
-                if (S_ISDIR(st.st_mode)) {
-                    log_info("/tmp/hibernation-setup-tool exists, removing it");
-
-                    if (umount2("/tmp/hibernation-setup-tool", UMOUNT_NOFOLLOW | MNT_DETACH) < 0) {
-                        /* See comment related to the umount2() call in handle_post_systemd_suspend_notification(). */
-                        if (errno != EINVAL)
-                            log_fatal("Error while unmounting /tmp/hibernation-setup-tool: %s", strerror(errno));
-                    }
-
-                    if (recursive_rmdir("/tmp/hibernation-setup-tool"))
-                        continue;
-
-                    notify_vm_host(HOST_VM_NOTIFY_PRE_HIBERNATION_FAILED);
-                    log_fatal("Couldn't remove /tmp/hibernation-setup-tool directory before proceeding");
-                }
-
-                log_info("/tmp/hibernation-setup-tool exists and isn't a directory! Removing it and trying again (try %d)", try);
-
-                if (!unlink("/tmp/hibernation-setup-tool"))
-                    continue;
-
-                notify_vm_host(HOST_VM_NOTIFY_PRE_HIBERNATION_FAILED);
-                log_fatal("Couldn't remove the file: %s, giving up", strerror(errno));
-            }
-
-            log_info("/tmp/hibernation-setup-tool couldn't be found but mkdir() told us it exists, trying again (try %d)", try);
-            continue;
+        if (!ensure_state_dir()) {
+            notify_vm_host(HOST_VM_NOTIFY_PRE_HIBERNATION_FAILED);
+            log_fatal("Couldn't prepare %s to store hibernation state", STATE_DIR);
         }
 
-        if (!is_file_on_fs("/tmp/hibernation-setup-tool", TMPFS_MAGIC)) {
-            log_info("/tmp isn't a tmpfs filesystem; trying to mount /tmp/hibernation-setup-tool as such");
-
-            if (mount("tmpfs", "/tmp/hibernation-setup-tool", "tmpfs", 0, NULL) < 0) {
-                notify_vm_host(HOST_VM_NOTIFY_PRE_HIBERNATION_FAILED);
-                log_fatal("Couldn't mount temporary filesystem: %s. We need this to detect cold boots!", strerror(errno));
-            }
-        }
-
-        char pattern[] = "/tmp/hibernation-setup-tool/hibernatedXXXXXX";
+        char pattern[] = STATE_DIR "/hibernatedXXXXXX";
         int fd = mkostemp(pattern, O_CLOEXEC);
         if (fd < 0) {
             notify_vm_host(HOST_VM_NOTIFY_PRE_HIBERNATION_FAILED);
@@ -1632,17 +1578,8 @@ static int handle_post_systemd_suspend_notification(const char *action)
         if (unlink(hibernate_lock_file_name) < 0)
             log_info("This is fine, but couldn't remove %s: %s", hibernate_lock_file_name, strerror(errno));
 
-        if (umount2("/tmp/hibernation-setup-tool", UMOUNT_NOFOLLOW | MNT_DETACH) < 0) {
-            /* EINVAL is returned if this isn't a mount point. This is normal if /tmp was already
-             * a tmpfs and we didn't create and mounted this directory in the pre-hibernate hook.
-             * Calling umount2() is cheaper than checking if this directory is indeed mounted as
-             * a tmpfs directory. */
-            if (errno != EINVAL)
-                log_info("While unmounting /tmp/hibernation-setup-tool: %s", strerror(errno));
-        }
-
-        if (!recursive_rmdir("/tmp/hibernation-setup-tool"))
-            log_info("While removing /tmp/hibernation-setup-tool: %s", strerror(errno));
+        if (rmdir(STATE_DIR) < 0 && errno != ENOENT)
+            log_info("This is fine, but couldn't remove %s: %s", STATE_DIR, strerror(errno));
 
         notify_vm_host(HOST_VM_NOTIFY_RESUMED_FROM_HIBERNATION);
         log_info("Post-hibernation hooks executed successfully");
